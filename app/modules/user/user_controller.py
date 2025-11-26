@@ -1,0 +1,130 @@
+from flask import request, jsonify, current_app, make_response, g
+from app.utils.jwt_utils import create_access_token, create_refresh_token
+from app.common.decorators import login_required, roles_required
+from app.utils.middlewares.auth_middleware import require_csrf
+from app.common.responses import api_success, api_error
+from app.common.errors import APIError
+from .user_manager import register_user, authenticate_user, update_profile_service
+from .password_manager import change_password_service, forgot_password_service, reset_password_service
+
+def register_controller():
+    payload = request.json or {}
+    res = register_user(payload)
+    return api_success(res, "User registered successfully", 201)
+
+def login_controller():
+    payload = request.json or {}
+
+    user = authenticate_user(payload.get("email"), payload.get("password"))
+    if not user:
+        return api_error("Invalid credentials", 401)
+
+    # Generate JWT Tokens
+    access_token = create_access_token(
+        {"id": str(user.id), "user_type": user.user_type}
+    )
+    refresh_token = create_refresh_token(
+        {"id": str(user.id)}
+    )
+
+    # Build response data
+    data = {
+        "user": {
+            "id": str(user.id),
+            "first_name": user.first_name or "",
+            "last_name": user.last_name or "",
+            "email": user.email,
+            "user_type": user.user_type
+        },
+        "tokens": {
+            "access": {
+                "token": access_token
+            },
+            "refresh": {
+                "token": refresh_token
+            }
+        }
+    }
+
+    return api_success(data, "User Login successfully", 200)
+
+
+def me_controller():
+    if not g.user:
+        return api_error("Unauthorized", 401)
+    
+    data = {
+        "user": {
+            "id": g.user.get("id"),
+            "first_name": g.user.get("first_name", ""),
+            "last_name": g.user.get("last_name", ""),
+            "email": g.user.get("email"),
+            "user_type": g.user.get("user_type", "user")
+        }
+    }
+    
+    return api_success(data, "User Retrieved successfully", 200)
+
+def change_password_controller():
+    if not g.user:
+        return api_error("Unauthorized", 401)
+    
+    data = request.json or {}
+    current_password = data.get("current_password")
+    new_password = data.get("new_password")
+    
+    if not current_password or not new_password:
+        return api_error("Current password and new password are required", 400)
+    
+    try:
+        result = change_password_service(g.user["id"], current_password, new_password)
+        return api_success(result, "Password changed successfully", 200)
+    except APIError as e:
+        return api_error(e.message, e.status_code)
+    except Exception as e:
+        return api_error("Failed to change password", 400)
+
+def forgot_password_controller():
+    data = request.json or {}
+    email = data.get("email")
+    
+    if not email:
+        return api_error("Email is required", 400)
+    
+    try:
+        result = forgot_password_service(email)
+        return api_success(result, "Reset token sent successfully", 200)
+    except APIError as e:
+        return api_error(e.message, e.status_code)
+    except Exception as e:
+        return api_error("Failed to process forgot password request", 400)
+
+def reset_password_controller():
+    data = request.json or {}
+    reset_token = data.get("reset_token")
+    new_password = data.get("new_password")
+    
+    if not reset_token or not new_password:
+        return api_error("Reset token and new password are required", 400)
+    
+    try:
+        result = reset_password_service(reset_token, new_password)
+        return api_success(result, "Password reset successfully", 200)
+    except APIError as e:
+        return api_error(e.message, e.status_code)
+    except Exception as e:
+        return api_error("Failed to reset password", 400)
+
+def update_profile_controller():
+    if not g.user:
+        return api_error("Unauthorized", 401)
+    
+    data = request.json or {}
+    
+    try:
+        result = update_profile_service(g.user["id"], data)
+        return api_success({"user": result}, "Profile updated successfully", 200)
+    except APIError as e:
+        return api_error(e.message, e.status_code)
+    except Exception as e:
+        return api_error("Failed to update profile", 400)
