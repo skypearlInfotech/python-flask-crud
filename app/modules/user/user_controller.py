@@ -4,7 +4,8 @@ from app.common.decorators import login_required, roles_required
 from app.utils.middlewares.auth_middleware import require_csrf
 from app.common.responses import api_success, api_error
 from app.common.errors import APIError
-from .user_manager import register_user, authenticate_user, update_profile_service
+from app.common.user_types import UserTypes
+from .user_manager import register_user, authenticate_user, update_profile_service, create_user_service, get_users_service, delete_user_service
 from .password_manager import change_password_service, forgot_password_service, reset_password_service
 
 def register_controller():
@@ -20,12 +21,12 @@ def login_controller():
         return api_error("Invalid credentials", 401)
 
     # Generate JWT Tokens
-    access_token = create_access_token(
-        {"id": str(user.id), "user_type": user.user_type}
-    )
-    refresh_token = create_refresh_token(
-        {"id": str(user.id)}
-    )
+    token_payload = {"id": str(user.id), "user_type": user.user_type}
+    if user.company_id:
+        token_payload["company_id"] = str(user.company_id)
+    
+    access_token = create_access_token(token_payload)
+    refresh_token = create_refresh_token({"id": str(user.id)})
 
     # Build response data
     data = {
@@ -34,7 +35,8 @@ def login_controller():
             "first_name": user.first_name or "",
             "last_name": user.last_name or "",
             "email": user.email,
-            "user_type": user.user_type
+            "user_type": user.user_type,
+            "company_id": str(user.company_id) if user.company_id else None
         },
         "tokens": {
             "access": {
@@ -59,11 +61,18 @@ def me_controller():
             "first_name": g.user.get("first_name", ""),
             "last_name": g.user.get("last_name", ""),
             "email": g.user.get("email"),
-            "user_type": g.user.get("user_type", "user")
+            "user_type": g.user.get("user_type", "user"),
+            "company_id": g.user.get("company_id")
         }
     }
     
     return api_success(data, "User Retrieved successfully", 200)
+
+def super_admin_only_controller():
+    return api_success({"message": "Super admin access granted"}, "Success", 200)
+
+def admin_only_controller():
+    return api_success({"message": "Admin access granted"}, "Success", 200)
 
 def change_password_controller():
     if not g.user:
@@ -128,3 +137,44 @@ def update_profile_controller():
         return api_error(e.message, e.status_code)
     except Exception as e:
         return api_error("Failed to update profile", 400)
+
+def create_user_controller():
+    """Create user - accessible by SUPER_ADMIN and COMPANY_OWNER"""
+    if not g.user:
+        return api_error("Unauthorized", 401)
+    
+    data = request.json or {}
+    
+    try:
+        result = create_user_service(g.user, data)
+        return api_success({"user": result}, "User created successfully", 201)
+    except APIError as e:
+        return api_error(e.message, e.status_code)
+    except Exception as e:
+        return api_error("Failed to create user", 400)
+
+def list_users_controller():
+    """List users - SUPER_ADMIN sees all, COMPANY_OWNER sees only their company users"""
+    if not g.user:
+        return api_error("Unauthorized", 401)
+    
+    try:
+        result = get_users_service(g.user)
+        return api_success({"users": result}, "Users retrieved successfully", 200)
+    except APIError as e:
+        return api_error(e.message, e.status_code)
+    except Exception as e:
+        return api_error("Failed to retrieve users", 400)
+
+def delete_user_controller(user_id):
+    """Delete user - accessible by SUPER_ADMIN and COMPANY_OWNER"""
+    if not g.user:
+        return api_error("Unauthorized", 401)
+    
+    try:
+        result = delete_user_service(g.user, user_id)
+        return api_success(result, "User deleted successfully", 200)
+    except APIError as e:
+        return api_error(e.message, e.status_code)
+    except Exception as e:
+        return api_error("Failed to delete user", 400)

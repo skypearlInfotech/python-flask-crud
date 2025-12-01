@@ -1,121 +1,164 @@
-from flask import request, current_app, g
+from flask import request, g
 from functools import wraps
-from app.common.errors import APIError
 from app.utils.jwt_utils import decode_access_token
 from app.modules.user.user_dao import find_user_by_id
-# from itsdangerous import URLSafeSerializer, BadSignature
-# import secrets
-
+from app.common.user_types import UserTypes
+from app.common.errors import APIError
 
 def register_middlewares(app):
-
     @app.before_request
     def attach_user():
+        """Attach authenticated user to global context g.user."""
         auth = request.headers.get("Authorization")
-        if auth and auth.startswith("Bearer "):
-            token = auth.split()[1]
-            jwt_data = decode_access_token(token, app.config)
-            if jwt_data and jwt_data.get("id"):
-                user = find_user_by_id(jwt_data.get("id"))
-                if user:
-                    g.user = {
-                        "id": str(user.id),
-                        "email": user.email,
-                        "first_name": user.first_name,
-                        "last_name": user.last_name,
-                        "user_type": user.user_type
-                    }
-                else:
-                    g.user = None
-            else:
-                g.user = None
-        else:
+
+        if not auth or not auth.startswith("Bearer "):
             g.user = None
-            
-        # CSRF-based authentication (commented out)
-        # csrf_token = request.headers.get("X-CSRF-Token")
-        # if csrf_token:
-        #     try:
-        #         s = URLSafeSerializer(app.config["SECRET_KEY"])
-        #         data = s.loads(csrf_token)
-        #         user_id = data.get("uid")
-        #         if user_id and user_id != "anon":
-        #             user = find_user_by_id(user_id)
-        #             if user:
-        #                 g.user = {
-        #                     "id": str(user.id),
-        #                     "roles": user.roles,
-        #                     "email": user.email
-        #                 }
-        #             else:
-        #                 g.user = None
-        #         else:
-        #             g.user = None
-        #     except BadSignature:
-        #         g.user = None
-        # else:
-        #     g.user = None
+            return
 
-    # CSRF cookie injection (commented out)
-    # @app.after_request
-    # def inject_csrf_cookie(response):
-    #     if request.endpoint == 'auth.login':
-    #         csrf_token = secrets.token_urlsafe(32)
-    #         response.set_cookie(
-    #             "csrf_token",
-    #             csrf_token,
-    #             httponly=False,
-    #             secure=False,
-    #             samesite="Strict"
-    #         )
-    #     elif not request.cookies.get("csrf_token"):
-    #         csrf_token = secrets.token_urlsafe(32)
-    #         response.set_cookie(
-    #             "csrf_token",
-    #             csrf_token,
-    #             httponly=False,
-    #             secure=False,
-    #             samesite="Strict"
-    #         )
-    #     return response
+        token = auth.split()[1]
+        jwt_data = decode_access_token(token, app.config)
+
+        if not jwt_data:
+            g.user = None
+            return
+
+        # Accept token containing {id} OR nested {user: {id}}
+        user_id = jwt_data.get("id") or \
+                  (jwt_data.get("user", {}).get("id")
+                   if isinstance(jwt_data.get("user"), dict)
+                   else None)
+
+        if not user_id:
+            g.user = None
+            return
+
+        user = find_user_by_id(user_id)
+
+        if not user:
+            g.user = None
+            return
+
+        # Attach minimal safe user data
+        g.user = {
+            "id": str(user.id),
+            "email": user.email,
+            "first_name": user.first_name,
+            "last_name": user.last_name,
+            "user_type": user.user_type,
+            "company_id": str(user.company_id) if user.company_id else None
+        }
+
+def login_required(f):
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        if not g.user:
+            raise APIError("Authentication required", 401)
+        return f(*args, **kwargs)
+    return wrapper
 
 
-
-
-
-# CSRF protection (commented out - using JWT instead)
-# def require_csrf(f):
-#     @wraps(f)
-#     def wrapper(*args, **kwargs):
-#         if request.method in ("POST", "PUT", "PATCH", "DELETE"):
-#             csrf_header = request.headers.get("X-CSRF-Token")
-#             csrf_cookie = request.cookies.get("csrf_token")
-#             if not csrf_header:
-#                 raise APIError("Missing CSRF header", 403)
-#             if not csrf_cookie:
-#                 raise APIError("Missing CSRF cookie", 403)
-#             if csrf_header != csrf_cookie:
-#                 raise APIError("Invalid CSRF token", 403)
-#         return f(*args, **kwargs)
-#     return wrapper
-
-def require_csrf(f):
-    return f
-
-
-def roles_required(user_type):
+def role_required(*allowed_roles):
+    """Allows multiple user roles."""
     def decorator(f):
         @wraps(f)
         def wrapper(*args, **kwargs):
-
             if not g.user:
-                raise APIError("Unauthorized", 401)
+                raise APIError("Authentication required", 401)
 
-            if g.user.get("user_type") != user_type:
-                raise APIError("Forbidden", 403)
+            if g.user.get("user_type") not in allowed_roles:
+                raise APIError("Insufficient permissions", 403)
 
             return f(*args, **kwargs)
         return wrapper
     return decorator
 
 
+def super_admin_required(f):
+    return role_required(UserTypes.SUPER_ADMIN)(f)
+
+
+def company_owner_required(f):
+    return role_required(UserTypes.SUPER_ADMIN, UserTypes.COMPANY_OWNER)(f)
+
+
+def user_required(f):
+    return role_required(UserTypes.USER)(f)
+
+def require_csrf(f):
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        if not g.user:
+            raise APIError("Authentication required", 401)
+        if not request.headers.get("X-CSRF-Token"):
+            raise APIError("CSRF token required", 403)
+        return f(*args, **kwargs)
+    return wrapper
+
+
+# from flask import request, current_app, g
+# from functools import wraps
+# from app.common.errors import APIError
+# from app.utils.jwt_utils import decode_access_token
+# from app.modules.user.user_dao import find_user_by_id
+# from app.common.user_types import UserTypes, has_permission
+
+
+# def register_middlewares(app):
+
+#     @app.before_request
+#     def attach_user():
+#         auth = request.headers.get("Authorization")
+#         if auth and auth.startswith("Bearer "):
+#             token = auth.split()[1]
+#             jwt_data = decode_access_token(token, app.config)
+#             if jwt_data:
+#                 # Handle nested user structure from JWT
+#                 user_id = jwt_data.get("id") or (jwt_data.get("user", {}).get("id") if isinstance(jwt_data.get("user"), dict) else None)
+#                 if user_id:
+#                     user = find_user_by_id(user_id)
+#                     if user:
+#                         g.user = {
+#                             "id": str(user.id),
+#                             "email": user.email,
+#                             "first_name": user.first_name,
+#                             "last_name": user.last_name,
+#                             "user_type": user.user_type,
+#                             "company_id": str(user.company_id) if user.company_id else None
+#                         }
+#                     else:
+#                         g.user = None
+#                 else:
+#                     g.user = None
+#             else:
+#                 g.user = None
+#         else:
+#             g.user = None
+
+
+# def require_csrf(f):
+#     return f
+
+
+# def roles_required(required_user_type):
+#     def decorator(f):
+#         @wraps(f)
+#         def wrapper(*args, **kwargs):
+#             if not g.user:
+#                 raise APIError("Unauthorized", 401)
+
+#             user_type = g.user.get("user_type")
+#             if not has_permission(user_type, required_user_type):
+#                 raise APIError("Insufficient permissions", 403)
+
+#             return f(*args, **kwargs)
+#         return wrapper
+#     return decorator
+
+# def super_admin_required(f):
+#     return roles_required(UserTypes.SUPER_ADMIN)(f)
+
+# def company_owner_required(f):
+#     return roles_required(UserTypes.COMPANY_OWNER)(f)
+
+# def user_required(f):
+#     return roles_required(UserTypes.USER)(f)
